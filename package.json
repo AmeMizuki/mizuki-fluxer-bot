@@ -1,13 +1,17 @@
 {
+  "name": "mizuki-fluxer-bot",
+  "version": "1.0.0",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "dependencies": {
+    "@fluxerjs/core": "^3.5.0",
     "axios": "^1.9.0",
     "cheerio": "^1.1.0",
-    "discord.js": "^14.19.3",
-    "dotenv": "^16.5.0",
-    "exif-parser": "^0.1.12",
-    "node-fetch": "^2.6.7",
-    "png-chunk-text": "^1.0.0",
-    "png-chunks-extract": "^1.0.0"
+    "dotenv": "^16.5.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.28.0",

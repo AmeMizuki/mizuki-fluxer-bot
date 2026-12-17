@@ -1,69 +1,41 @@
-const { getTweetIdFromUrl, fetchTweetData, buildTranslatedTweetMessage, getTweetMedia } = require('./twitterUtils');
-const { createTweetEmbed, buildTweetCards } = require('../../utils/embedBuilder');
+const { fetchTweetData, buildTranslatedTweetMessage, getTweetMedia } = require('./twitterUtils');
+const { createTweetEmbeds } = require('./tweetEmbeds');
 
-// FxEmbed mirror links with a translation suffix, e.g. fixupx.com/user/status/123/tw
-const TRANSLATED_URL_REGEX = /https?:\/\/(?:www\.)?(?:fixupx|fixvx|fxtwitter|vxtwitter)\.com\/\S*?\/status\/(\d+)\/([a-z]{2})\b/gi;
+const LINK_REGEX = /https?:\/\/[^\s<>()[\]{}"'`]+/gi;
+const STATUS_URL = /^https?:\/\/(?:www\.)?(x|twitter|fixupx|fixvx|fxtwitter|vxtwitter)\.com(\/(?:(?:i\/web|\w+)\/)?status(?:es)?\/(\d+)(?:\/([a-z]{2}|\d+))?)(?=[/?#.,!;:]|$)/i;
 
 class TwitterService {
-	constructor() {
-		this.urlRegex = /https?:\/\/(?:www\.)?(?:twitter\.com|x\.com)\/\S+\/status\/(\d+)/gi;
-	}
-
 	detectUrls(content) {
-		return [...(content.match(this.urlRegex) || []), ...(content.match(TRANSLATED_URL_REGEX) || [])];
+		const urls = [];
+		for (const link of content.match(LINK_REGEX) ?? []) {
+			const url = STATUS_URL.exec(link)?.[0];
+			if (url) urls.push(url);
+		}
+		return urls;
 	}
 
 	async processUrl(url) {
-		const translatedMatch = new RegExp(TRANSLATED_URL_REGEX.source, 'i').exec(url);
-		if (translatedMatch) {
-			const translated = await buildTranslatedTweetMessage(translatedMatch[1], translatedMatch[2].toLowerCase());
-			if (!translated) return { type: 'fallback', content: url };
-			const cards = buildTweetCards(translated.embeds);
-			return cards
-				? { type: 'cards', text: translated.text, content: cards }
-				: { type: 'embeds', text: translated.text, content: translated.embeds };
-		}
-
-		const tweetId = getTweetIdFromUrl(url);
-		if (!tweetId) {
-			return {
-				type: 'fallback',
-				content: this.createFallbackLink(url, 'Invalid link format'),
-			};
+		const [, host, path, tweetId, suffix] = url.match(STATUS_URL);
+		if (!/^(x|twitter)$/i.test(host) && /^[a-z]{2}$/i.test(suffix)) {
+			const translated = await buildTranslatedTweetMessage(tweetId, suffix.toLowerCase());
+			return translated
+				? { type: 'embeds', text: translated.text, content: translated.embeds }
+				: { type: 'fallback', content: url };
 		}
 
 		const tweetResult = await fetchTweetData(tweetId);
-		if (!tweetResult) {
-			return {
-				type: 'fallback',
-				content: this.createFallbackLink(url, 'Failed to get detailed information', 'fixupx'),
-			};
+		if (!tweetResult?.data) {
+			const domain = tweetResult?.source === 'vxtwitter' ? 'fixvx.com' : 'fixupx.com';
+			return { type: 'fallback', content: `https://${domain}${path}` };
 		}
 
-		const { data: tweetData, source } = tweetResult;
-
-		if (!tweetData) {
-			return {
-				type: 'fallback',
-				content: this.createFallbackLink(url, 'Failed to get detailed information', source),
-			};
-		}
-
-		const { imageUrls, previewLinks } = await getTweetMedia(tweetData, url);
-		const text = previewLinks.join('\n') || undefined;
-		const embeds = await createTweetEmbed(tweetData, url, imageUrls);
-		const cards = buildTweetCards(embeds);
-		return { type: cards ? 'cards' : 'embeds', text, content: cards ?? embeds };
+		const { imageUrls, previewLinks } = await getTweetMedia(tweetResult.data, url);
+		return {
+			type: 'embeds',
+			text: previewLinks.join('\n') || undefined,
+			content: createTweetEmbeds(tweetResult.data, url, imageUrls),
+		};
 	}
-
-	createFallbackLink(originalUrl, reason = '', source = 'fixupx') {
-		const domain = source === 'vxtwitter' ? 'fixvx.com' : 'fixupx.com';
-		const convertedLink = originalUrl.replace(/(twitter\.com|x\.com)/, domain);
-
-		const reasonText = reason ? ` (${reason})` : '';
-		return `\n${convertedLink}${reasonText}`;
-	}
-
 }
 
 module.exports = TwitterService;

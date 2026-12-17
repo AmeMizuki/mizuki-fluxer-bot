@@ -1,12 +1,13 @@
 const axios = require('axios');
 const cheerio = require('cheerio');
-const { EmbedBuilder } = require('discord.js');
-const { createTranslatedTweetEmbed } = require('../../utils/embedBuilder');
+const { EmbedBuilder } = require('@fluxerjs/core');
+const { createTranslatedTweetEmbed } = require('./tweetEmbeds');
 
 const IMAGE_URL = /^[^?#]*\.(?:gif|webp)(?:[?#]|$)/i;
 const IMAGE_CDN_URL = /^https:\/\/(?:(?:pbs|video)\.twimg\.com|media\.fxtwitter\.com|gifs\.vxtwitter\.com)\//i;
 const X_GIF_VIDEO_URL = /^https:\/\/video\.twimg\.com\/tweet_video\/[^/?#]+\.mp4(?:[?#]|$)/i;
-const DISCORD_USER_AGENT = 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)';
+// FxEmbed mirrors serve media variants to this crawler user agent.
+const MIRROR_CRAWLER_USER_AGENT = 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)';
 
 function isGif(media) {
 	return media.type === 'gif' || media.type === 'animated_gif' || X_GIF_VIDEO_URL.test(media.url);
@@ -30,10 +31,6 @@ function parseTweetUrl(url) {
 function getTweetIdFromUrl(url) {
 	const parsed = parseTweetUrl(url);
 	return parsed ? parsed.tweetId : null;
-}
-
-function buildTranslatedTweetUrl(tweet, language) {
-	return `https://fixupx.com/${tweet.screenName || 'i'}/status/${tweet.tweetId}/${language}`;
 }
 
 function convertVxTwitterData(vxData) {
@@ -102,10 +99,8 @@ function convertVxTwitterMedia(mediaExtended) {
 }
 
 async function fetchTranslatedTweet(tweetId, language) {
-	const { default: fetch } = await import('node-fetch');
-
 	try {
-		const response = await fetch(`https://api.fxtwitter.com/status/${tweetId}/${language}`, { timeout: 7000 });
+		const response = await fetch(`https://api.fxtwitter.com/status/${tweetId}/${language}`, { signal: AbortSignal.timeout(7000) });
 		if (!response.ok) {
 			return null;
 		}
@@ -127,7 +122,7 @@ async function probeAnimatedImage(url) {
 			signal: AbortSignal.timeout(5000),
 			validateStatus: status => status === 200 || status === 206,
 			headers: {
-				'User-Agent': DISCORD_USER_AGENT,
+				'User-Agent': MIRROR_CRAWLER_USER_AGENT,
 				Range: 'bytes=0-20',
 			},
 		});
@@ -166,19 +161,17 @@ async function getAnimatedPreviewUrl(originalUrl, mediaNumber = 1) {
 	return probeAnimatedImage(`https://d.fixupx.com/${tweet.screenName || 'i'}/status/${tweet.tweetId}/video/${mediaNumber}`);
 }
 
-async function getFixVxImageUrl(originalUrl, mediaNumber) {
-	const tweet = originalUrl && parseTweetUrl(originalUrl);
-	if (!tweet) return null;
-
+async function getFixVxImageUrl(url) {
 	try {
-		const { data } = await axios.get(`https://fixvx.com/${tweet.screenName || 'i'}/status/${tweet.tweetId}/${mediaNumber}`, {
+		const { data } = await axios.get(url, {
 			timeout: 5000,
 			signal: AbortSignal.timeout(5000),
-			headers: { 'User-Agent': DISCORD_USER_AGENT },
+			headers: { 'User-Agent': MIRROR_CRAWLER_USER_AGENT },
 		});
-		// Use the image FixVX gives Discord, not the source MP4 or the post URL.
 		const imageUrl = cheerio.load(data)('meta[property="og:image"]').attr('content');
-		return imageUrl && new URL(imageUrl).protocol === 'https:' ? imageUrl : null;
+		return imageUrl && IMAGE_URL.test(imageUrl) && IMAGE_CDN_URL.test(imageUrl)
+			? await probeAnimatedImage(imageUrl)
+			: null;
 	}
 	catch {
 		return null;
@@ -198,10 +191,13 @@ async function getTweetMedia(tweetData, originalUrl) {
 		// FixupX indexes all media, including photos, rather than just videos.
 		const mediaIndex = tweetData.media.all?.findIndex(media => media === video || (video.url && media.url === video.url)) ?? -1;
 		const mediaNumber = (mediaIndex < 0 ? index : mediaIndex) + 1;
+		const tweet = originalUrl && parseTweetUrl(originalUrl);
+		const fallback = tweet && `https://fixvx.com/${tweet.screenName || 'i'}/status/${tweet.tweetId}/${mediaNumber}`;
 		const imageUrl = (isImageUrl && IMAGE_CDN_URL.test(video.url) && await probeAnimatedImage(video.url))
 			|| await getAnimatedPreviewUrl(originalUrl, mediaNumber)
-			|| await getFixVxImageUrl(originalUrl, mediaNumber);
+			|| (fallback && await getFixVxImageUrl(fallback));
 		if (imageUrl) imageUrls.push(imageUrl);
+		else if (fallback) previewLinks.push(fallback);
 	}
 	return { imageUrls, previewLinks };
 }
@@ -228,7 +224,7 @@ async function buildTranslatedTweetMessage(tweetId, language) {
 		quote = { ...quote, text: quote.translation.text };
 	}
 
-	const embed = await createTranslatedTweetEmbed({ ...translatedTweet, text: translatedText }, translatedTweet.url, quote);
+	const embed = createTranslatedTweetEmbed({ ...translatedTweet, text: translatedText }, translatedTweet.url, quote);
 	const embeds = [embed];
 	let firstPhoto = true;
 	const previewLinks = [];
@@ -247,11 +243,9 @@ async function buildTranslatedTweetMessage(tweetId, language) {
 }
 
 async function fetchTweetData(tweetId) {
-	const { default: fetch } = await import('node-fetch');
-
 	try {
 		const fxApiUrl = `https://api.fxtwitter.com/status/${tweetId}`;
-		const fxResponse = await fetch(fxApiUrl, { timeout: 5000 });
+		const fxResponse = await fetch(fxApiUrl, { signal: AbortSignal.timeout(5000) });
 
 		if (fxResponse.ok) {
 			const fxData = await fxResponse.json();
@@ -281,7 +275,7 @@ async function fetchTweetData(tweetId) {
 
 	try {
 		const vxApiUrl = `https://api.vxtwitter.com/i/status/${tweetId}`;
-		const vxResponse = await fetch(vxApiUrl, { timeout: 5000 });
+		const vxResponse = await fetch(vxApiUrl, { signal: AbortSignal.timeout(5000) });
 
 		if (!vxResponse.ok) {
 			console.error(`Vxtwitter API HTTP error! status: ${vxResponse.status} for tweet ID: ${tweetId}`);
@@ -312,12 +306,7 @@ async function fetchTweetData(tweetId) {
 }
 
 module.exports = {
-	getTweetIdFromUrl,
-	parseTweetUrl,
-	buildTranslatedTweetUrl,
 	fetchTweetData,
 	buildTranslatedTweetMessage,
-	getAnimatedPreviewUrl,
 	getTweetMedia,
-	convertVxTwitterData,
 };

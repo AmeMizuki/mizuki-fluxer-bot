@@ -1,249 +1,77 @@
-const { Client, GatewayIntentBits, Partials, Routes } = require('discord.js');
-const { REST } = require('@discordjs/rest');
-
-// 導入配置和工具模組
-const { BOT_TOKEN, CLIENT_ID } = require('./config');
-const { urlConversionService } = require('./services');
-const { loadReactionRoles } = require('./utils/reactionRoleStorage');
-const { commands, ...commandHandlers } = require('./commands');
-const { loadSteamMonitoredChannels } = require('./utils/steamStorage');
-const SteamService = require('./services/steam/steamService');
-const { initBotSignature } = require('./utils/embedBuilder');
-
-// 確保 Bot 有權限讀取訊息內容、訊息歷史、發送訊息、管理表情符號等
-const client = new Client({
-	intents: [
-		GatewayIntentBits.Guilds,
-		GatewayIntentBits.GuildMembers,
-		GatewayIntentBits.GuildMessages,
-		GatewayIntentBits.MessageContent,
-		// 必須啟用，才能讀取訊息內容和附件
-		GatewayIntentBits.GuildMessageReactions,
-		// 監聽表情符號反應
-		GatewayIntentBits.DirectMessages,
-		// 允許 Bot 私訊使用者
-	],
-	partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.GuildMember],
-	// 處理部分訊息、頻道、反應
-});
-
-// Steam service instance
-const steamService = new SteamService();
-
-client.on('ready', async () => {
-	console.log(`Logged in as ${client.user.tag}!`);
-	await initBotSignature(client);
-
-	const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
-
-	try {
-		console.log('Started refreshing application (/) commands.');
-		await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commands });
-		console.log('Successfully reloaded application (/) commands.');
-	}
-	catch (error) {
-		console.error(error);
+async function main() {
+	const [major, minor] = process.versions.node.split('.').map(Number);
+	if (major < 22 || (major === 22 && minor < 19)) {
+		throw new Error(`Node.js 22.19.0 or newer is required (found ${process.version}). Upgrade Node.js, reopen your terminal, then run npm start.`);
 	}
 
-	// Start Steam deals monitoring
-	startSteamMonitoring();
-});
+	const { FLUXER_BOT_TOKEN } = require('./config');
+	if (!FLUXER_BOT_TOKEN) {
+		throw new Error('Set FLUXER_BOT_TOKEN in .env or in the environment.');
+	}
 
-// Steam monitoring function
-async function checkSteamDeals() {
-	try {
-		const monitoredChannels = loadSteamMonitoredChannels();
-		if (monitoredChannels.length === 0) {
-			return;
-		}
+	const { Client, Events } = require('@fluxerjs/core');
+	const TwitterService = require('./services/twitter/twitterService');
+	const twitter = new TwitterService();
+	const client = new Client();
+	client.on(Events.Ready, () => console.log(`Logged in to Fluxer as ${client.user.tag}!`));
+	client.on(Events.Error, error => console.error('Fluxer client error:', error));
 
-		const deals = await steamService.fetchCurrentDeals();
-		if (deals.length === 0) {
-			return;
-		}
+	client.on(Events.MessageCreate, async message => {
+		if (message.author.bot && !message.webhookId) return;
 
-		console.log(`Broadcasting ${deals.length} current Steam deals`);
-		const message = await steamService.createDealsMessage(deals);
+		const urls = twitter.detectUrls(message.content);
+		if (urls.length === 0) return;
 
-		// Send to all monitored channels
-		for (const channelId of monitoredChannels) {
+		let sentAll = true;
+		const allowedMentions = { parse: [] };
+		for (const url of new Set(urls)) {
 			try {
-				const channel = await client.channels.fetch(channelId);
-				if (channel) {
-					await channel.send(message);
+				const result = await twitter.processUrl(url);
+				if (result.type === 'fallback') {
+					if (result.content === url) sentAll = false;
+					else await message.send({ content: result.content, allowedMentions });
+					continue;
+				}
+
+				// Video and GIF fallback links need their own message to unfurl.
+				for (const content of result.text?.split('\n') ?? []) {
+					await message.send({ content, allowedMentions });
+				}
+
+				if (client.user) {
+					result.content[0].setFooter({
+						text: client.user.globalName || client.user.username,
+						iconURL: client.user.displayAvatarURL({ extension: 'png', size: 128 }),
+					});
+				}
+
+				for (let i = 0; i < result.content.length; i += 10) {
+					await message.send({ embeds: result.content.slice(i, i + 10), allowedMentions });
 				}
 			}
 			catch (error) {
-				console.error(`Failed to send Steam deals to channel ${channelId}:`, error);
+				sentAll = false;
+				console.error(`Failed to repair preview for ${url}:`, error);
 			}
 		}
-	}
-	catch (error) {
-		console.error('Error checking Steam deals:', error);
-	}
-}
 
-function startSteamMonitoring() {
-	const DAILY_CHECK_INTERVAL = 24 * 60 * 60 * 1000;
-	const TARGET_HOUR_UTC = 4;
+		// Fluxer's flag persists even if the original preview has not unfurled yet.
+		// The flag applies to the entire message, including unrelated links.
+		if (!sentAll || !message.guildId || message.flags.has('SuppressEmbeds')
+			|| urls.length !== message.content.match(/https?:\/\//gi).length) return;
 
-	const now = new Date();
-	const nextCheck = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), TARGET_HOUR_UTC, 0, 0, 0));
-
-	if (nextCheck.getTime() <= now.getTime()) {
-		nextCheck.setUTCDate(nextCheck.getUTCDate() + 1);
-	}
-
-	const initialDelay = nextCheck.getTime() - now.getTime();
-
-	console.log(`Starting Steam deals monitoring. Next check scheduled for ${nextCheck.toISOString()} (12:00 Asia/Taipei).`);
-
-	setTimeout(() => {
-		checkSteamDeals();
-		setInterval(() => {
-			checkSteamDeals();
-		}, DAILY_CHECK_INTERVAL);
-	}, initialDelay);
-}
-
-client.on('interactionCreate', async interaction => {
-	try {
-		await handleInteraction(interaction);
-	}
-	catch (error) {
-		console.error(`Unhandled error in interactionCreate (${interaction.commandName}):`, error);
-	}
-});
-
-async function handleInteraction(interaction) {
-	if (interaction.isChatInputCommand()) {
-		if (interaction.commandName === 'reactmessage') {
-			await commandHandlers.handleReactMessageCommand(interaction);
-		}
-
-		if (interaction.commandName === 'steam') {
-			await commandHandlers.handleSteamCommand(interaction);
-		}
-
-		if (interaction.commandName === 'translate') {
-			await commandHandlers.handleTranslateCommand(interaction);
-		}
-
-		if (interaction.commandName === 'ai-ranking') {
-			await commandHandlers.handleAiRankingCommand(interaction);
-		}
-	}
-	else if (interaction.isContextMenuCommand()) {
-		if (interaction.commandName === '檢查圖片資訊') {
-			await commandHandlers.handleViewImageInfoCommand(interaction);
-		}
-		else if (interaction.commandName === '收藏圖片') {
-			await commandHandlers.handleFavoriteImageCommand(interaction);
-		}
-		else if (interaction.commandName === '刪除訊息') {
-			await commandHandlers.handleDeleteMessageCommand(interaction);
-		}
-		else if (interaction.commandName === '移除機器人反應') {
-			await commandHandlers.handleRemoveBotReactionsCommand(interaction);
-		}
-		else if (interaction.commandName === '轉換為GIF') {
-			await commandHandlers.handleConvertToGifCommand(interaction);
-		}
-	}
-}
-
-client.on('messageReactionAdd', async (reaction, user) => {
-	if (user.bot) return;
-
-	// Fetch partials
-	if (reaction.partial) {
-		try { await reaction.fetch(); }
-		catch (error) { console.error('Error fetching reaction:', error); return; }
-	}
-	if (reaction.message.partial) {
-		try { await reaction.message.fetch(); }
-		catch (error) { console.error('Error fetching message:', error); return; }
-	}
-
-	// Reaction Role Logic
-	const reactionRoles = loadReactionRoles();
-	const emojiId = reaction.emoji.id || reaction.emoji.name;
-	const roleId = reactionRoles[reaction.message.id]?.[emojiId];
-
-	if (roleId) {
 		try {
-			const member = await reaction.message.guild.members.fetch(user.id);
-			await member.roles.add(roleId);
+			await message.edit({ flags: 'SuppressEmbeds' });
 		}
 		catch (error) {
-			console.error(`Failed to add role ${roleId} to user ${user.id}:`, error);
+			console.error('Failed to suppress original preview:', error);
 		}
-	}
+	});
+
+	await client.login(FLUXER_BOT_TOKEN);
+}
+
+main().catch(error => {
+	console.error(error.message);
+	process.exitCode = 1;
 });
-
-client.on('messageReactionRemove', async (reaction, user) => {
-	if (user.bot) return;
-
-	if (reaction.partial) {
-		try { await reaction.fetch(); }
-		catch (error) { console.error('Error fetching reaction:', error); return; }
-	}
-	if (reaction.message.partial) {
-		try { await reaction.message.fetch(); }
-		catch (error) { console.error('Error fetching message:', error); return; }
-	}
-
-	const reactionRoles = loadReactionRoles();
-	const emojiId = reaction.emoji.id || reaction.emoji.name;
-
-	const roleId = reactionRoles[reaction.message.id]?.[emojiId];
-	if (roleId) {
-		try {
-			const member = await reaction.message.guild.members.fetch(user.id);
-			await member.roles.remove(roleId);
-		}
-		catch (error) {
-			console.error(`Failed to remove role ${roleId} from user ${user.id}:`, error);
-		}
-	}
-});
-
-client.on('messageCreate', async message => {
-	if (message.author.bot && !message.webhookId) return;
-
-	// Handle URL conversions (Twitter, etc.)
-	const hasUrlsToProcess = urlConversionService.hasUrlsToProcess(message.content);
-	if (hasUrlsToProcess) {
-		try {
-			await message.suppressEmbeds(true);
-			// console.log(`Fast suppressed embeds for message: ${message.id}`);
-		}
-		catch (error) {
-			console.error('Failed to fast suppress embeds:', error);
-		}
-	}
-
-	const conversionResults = await urlConversionService.processMessage(message.content);
-
-	if (conversionResults.length > 0) {
-		await urlConversionService.sendResults(conversionResults, message.channel, message);
-	}
-});
-
-client.on('messageUpdate', async (oldMessage, newMessage) => {
-	if (newMessage.author?.bot && !newMessage.webhookId) return;
-	if (newMessage.embeds.length === 0) return;
-	if ((newMessage.flags?.bitfield & 4) !== 0) return; // already SUPPRESS_EMBEDS
-
-	if (!urlConversionService.hasUrlsToProcess(newMessage.content)) return;
-
-	try {
-		await newMessage.suppressEmbeds(true);
-		// console.log(`Suppressed late embed for message: ${newMessage.id}`);
-	}
-	catch (error) {
-		console.error('Failed to suppress late embed:', error);
-	}
-});
-
-client.login(BOT_TOKEN);
